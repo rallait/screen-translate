@@ -2,6 +2,14 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v1.1.1] - 2026-12-20
+
+紧急修复翻译接口整体瘫痪：有道演示 aidemo 接口下线（返回 401 not login），MyMemory 匿名端被限流，auto 翻译源链全部不可用。
+
+- auto 翻译源链由 `[youdao-demo, mymemory]` 改为 `[google, youdao-demo, mymemory]`
+- Google 免密钥端点（`translate.googleapis.com/translate_a/single`）不再强制要求代理，直连或代理都自动可用
+- Google 接口自身超时提到 12 秒（比 MyMemory 的 6 秒更稳），失败后自动下一个源
+
 ## [v1.1.0] - 2026-12-20
 
 稳定性修复：解决「图标能出来、译文不弹、进程和托盘还在」的静默失效。

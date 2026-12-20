@@ -301,12 +301,12 @@ class Translator:
         baidu = BaiduOfficial(appid, secret) if appid and secret else None
         mode = self.cfg.get("provider", "auto")
         proxy = (self.cfg.get("network", {}).get("proxy") or "").strip()
-        google = GoogleGtx(proxy) if proxy else None
+        google = GoogleGtx(proxy)          # 无代理也可以直连（translate.googleapis.com）
         chain = []
         if mode == "baidu":
             if baidu is None:
-                log.warning("选择了百度翻译源但未填写 appid/密钥，临时回退到有道演示接口")
-                chain = [YoudaoDemo()]
+                log.warning("选择了百度翻译源但未填写 appid/密钥，临时回退到谷歌接口")
+                chain = [google, MyMemory(), YoudaoDemo()]
             else:
                 chain = [baidu]
         elif mode == "youdao":
@@ -314,15 +314,9 @@ class Translator:
         elif mode == "mymemory":
             chain = [MyMemory()]
         elif mode == "google":
-            if google is None:
-                log.warning("谷歌接口需要先填写代理地址，临时回退到有道演示接口")
-                chain = [YoudaoDemo()]
-            else:
-                chain = [google]
-        else:  # auto：只用免密钥、免注册的接口，有道优先，MyMemory 兜底
-            chain = [YoudaoDemo(), MyMemory()]
-            if google is not None:
-                chain.append(google)
+            chain = [google]
+        else:  # auto：谷歌免密钥端点优先（直连或代理），有道、MyMemory 兜底
+            chain = [google, YoudaoDemo(), MyMemory()]
         return chain
 
     def reload(self):
