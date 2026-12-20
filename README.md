@@ -15,7 +15,7 @@
 
 **screen-translate** is a Windows hover-translate tool: drag-select any English text, hover the floating "译" icon, and the translation pops up right below your selection — no hotkeys, no window switching.
 
-- Key-free translation (Youdao demo endpoint with MyMemory fallback, auto retry)
+- Key-free translation (Google gtx endpoint, Youdao demo and MyMemory as fallbacks, auto retry & degrade)
 - Smart mixed-language handling: pure Chinese is left alone, English segments translate in place
 - Bilingual mode (translation + original), English TTS, screenshot OCR
 - 5 instantly-switchable themes (colors + fonts + animations), tray resident, single instance
@@ -28,7 +28,7 @@
 - **拖选即译**：拖动超过 25px 自动取词，选区旁出现「译」圆标，鼠标移上去才发请求，避免误触浪费额度
 - **智能免打扰**：纯中文不弹图标；中英混排只翻英文段，中文与全角标点原位保留
 - **无字数上限**：长文本按 800 字分块并发请求，按序拼接
-- **免密钥翻译源**：有道演示接口为主、MyMemory 兜底，失败自动降级，限流退避重试
+- **免密钥翻译源**：Google 免密钥端点（直连或代理均可）优先，有道演示、MyMemory 自动降级；失败自动切换，限流退避重试
 - **双语对照**：译文下方附英文原文，可随时开关
 - **朗读英文**：调用 Windows 自带语音，只念英文片段
 - **截图翻译**：框选屏幕区域做 OCR（支持 RapidOCR，缺失时自动用 Windows 自带 OCR）
