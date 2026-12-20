@@ -11,7 +11,8 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (ThreadPoolExecutor, TimeoutError as FutureTimeout,
+                                as_completed)
 
 import requests
 
@@ -374,7 +375,11 @@ class Translator:
             return "".join(values[k] for k in order)
 
         workers = max(1, min(4, int(self.cfg.get("behavior", {}).get("max_workers", 3))))
+        # 整轮预算：单个块最多要等 3 次有道退避（约 30 秒），多块叠加会一直转圈，
+        # 这里给整轮一个总时限，超时就把已完成部分给出并说明原因。
+        budget = float(self.cfg.get("behavior", {}).get("translate_timeout", 30) or 0)
         acc, pos, errors = "", 0, []
+        timed_out = False
 
         def emit_ready():
             """按原顺序把已完成块拼接并回传（未完成的块先等着）"""
@@ -387,23 +392,35 @@ class Translator:
             if progressed and on_update:
                 on_update(acc)
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
             futures = {pool.submit(self._translate_one, ch): key for key, ch in pending}
-            for fut in as_completed(futures):
-                if cancel is not None and cancel.is_set():
-                    for f in futures:
-                        f.cancel()
-                    return acc
-                key = futures[fut]
-                try:
-                    out, from_cache = fut.result()
-                    values[key] = out
-                except Exception as e:
-                    errors.append(str(e))
-                    values[key] = ""         # 占位，保证顺序指针能前进
-                emit_ready()
+            try:
+                for fut in as_completed(futures, timeout=budget if budget > 0 else None):
+                    if cancel is not None and cancel.is_set():
+                        return acc
+                    key = futures[fut]
+                    try:
+                        out, from_cache = fut.result()
+                        values[key] = out
+                    except Exception as e:
+                        errors.append(str(e))
+                        values[key] = ""         # 占位，保证顺序指针能前进
+                    emit_ready()
+            except FutureTimeout:
+                timed_out = True
+                log.warning("整轮翻译超过 %.0f 秒仍未完成，放弃剩余分块", budget)
+        finally:
+            # 不等在途请求：取消后立刻返回，避免旧请求拖住 worker 线程
+            pool.shutdown(wait=False, cancel_futures=True)
         emit_ready()
 
+        if timed_out:
+            if not acc.strip():
+                raise TranslationError("翻译超时（%.0f 秒），请检查网络或稍后再试" % budget)
+            if on_update:
+                on_update(acc + "\n\n[翻译超时，部分内容未完成]")
+            return acc
         if errors and not acc.strip():
             raise TranslationError(errors[0])
         if errors:

@@ -2,9 +2,10 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/**']
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -20,6 +21,28 @@ jobs:
         run: python -m py_compile auto_translate.py ui.py translator.py ocr.py tts.py config.py
       - name: Unit tests
         run: python -m pytest tests -q
+
+  artifact:
+    # 非 tag 的 push / PR：只打包并上传 artifact 供真机自测；tag 仍走下面的 Release 流程
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Build exe
+        run: pyinstaller screen-translate.spec --clean --noconfirm
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-translate-windows
+          path: dist/screen-translate.exe
+          if-no-files-found: error
+          retention-days: 14
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
