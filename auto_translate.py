@@ -58,7 +58,7 @@ except Exception as _exc:               # 缺依赖、DLL 加载失败等
     _STARTUP_ERROR = _exc
 
 SCRIPT = os.path.abspath(__file__)
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 MAX_TEXT = 10000                      # 单次划词翻译上限，防止超大文本卡死
 MUTEX_NAME = "Global\\hxy_translate_single"
 ERROR_ALREADY_EXISTS = 183
