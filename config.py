@@ -27,6 +27,7 @@ DEFAULTS = {
         "hotkey_quit": "ctrl+alt+q",
         "hotkey_ocr": "ctrl+alt+s",
         "max_workers": 3,
+        "translate_timeout": 30,        # 整轮翻译总时限（秒），0 表示不限
         "clipboard_restore": True,
     },
     "autostart": False,

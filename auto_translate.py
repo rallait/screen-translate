@@ -16,6 +16,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 from logging.handlers import RotatingFileHandler
 
 
@@ -38,21 +39,32 @@ def hide_console():
 
 hide_console()
 
-import keyboard
-import pyperclip
-import tkinter as tk
-from pynput import mouse
+# 重依赖集中导入：pythonw / 打包后都没有控制台，导入失败必须自己留痕并弹窗，
+# 否则用户看到的只是「双击没反应」。原因先存下来，由 main() 负责可见化。
+_STARTUP_ERROR = None
+try:
+    import keyboard
+    import pyperclip
+    import tkinter as tk
+    from pynput import mouse
 
-import config as cfgmod
-import ocr
-import tts
-import ui
-from translator import Cache, TranslationError, Translator, english_only, needs_translation
+    import config as cfgmod
+    import ocr
+    import tts
+    import ui
+    from translator import (Cache, TranslationError, Translator, english_only,
+                            needs_translation)
+except Exception as _exc:               # 缺依赖、DLL 加载失败等
+    _STARTUP_ERROR = _exc
 
 SCRIPT = os.path.abspath(__file__)
 __version__ = "1.0.0"
 MAX_TEXT = 10000                      # 单次划词翻译上限，防止超大文本卡死
 MUTEX_NAME = "Global\\hxy_translate_single"
+ERROR_ALREADY_EXISTS = 183
+ALREADY_RUNNING = object()            # single_instance() 的「已有实例」哨兵
+HOOK_IDLE_LIMIT = 300                 # 秒：这么久没收到鼠标事件且系统仍在响应，判定钩子失效
+WATCHDOG_INTERVAL = 5000              # 毫秒：看门狗巡检间隔
 task_queue = queue.Queue()            # 线程 -> Tk 主线程 的安全通道
 
 log = logging.getLogger("app")
@@ -74,18 +86,67 @@ def setup_logging():
                                  encoding="utf-8"))
     except Exception:
         pass
-    log.info("启动：python=%s", sys.executable)
+    log.info("启动：python=%s version=%s", sys.executable, __version__)
+
+
+def report_startup_failure(exc):
+    """启动期依赖/组件加载失败：写 startup.log 并弹窗，避免 pythonw 下静默退出"""
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    path = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                        "hxy-translate", "startup.log")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n===== %s 启动失败 =====\n%s"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), detail))
+    except Exception:
+        pass
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write(detail)
+        except Exception:
+            pass
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "划词翻译启动失败：%s\n\n可能是依赖缺失或组件损坏。\n详情已写入：\n%s"
+            % (exc, path),
+            "划词翻译", 0x10)          # MB_ICONERROR
+    except Exception:
+        pass
 
 
 def single_instance():
-    """已有一个实例在跑就静默退出"""
+    """返回互斥体句柄；ALREADY_RUNNING 表示已有实例；0 表示没建成锁（放行）
+
+    注意：「已有实例」和「建锁失败」必须区分开，否则权限/DLL 异常会被
+    当成已有实例而静默退出。
+    """
     try:
         handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        if ctypes.windll.kernel32.GetLastError() == 183:   # ERROR_ALREADY_EXISTS
-            return None
+        err = ctypes.windll.kernel32.GetLastError()
+        if err == ERROR_ALREADY_EXISTS:
+            return ALREADY_RUNNING
+        if not handle:
+            log.warning("单实例互斥体创建失败（错误码 %s），本次不做单实例限制", err)
+            return 0
         return handle
+    except Exception as e:
+        log.warning("单实例检查异常：%s", e)
+        return 0
+
+
+def notice_already_running():
+    """已有实例时的可见提示：以前这里静默 return 0，用户只看到「双击没反应」"""
+    log.warning("已有实例在运行，本次启动退出")
+    try:
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "划词翻译已经在运行。\n\n如果托盘里看不到图标、或拖选没有反应，"
+            "请在任务管理器里结束 screen-translate.exe / pythonw.exe 后重新启动。",
+            "划词翻译", 0x40 | 0x40000)   # MB_ICONINFORMATION | MB_TOPMOST
     except Exception:
-        return None
+        pass
 
 
 # ---------------- 开机自启 ----------------
@@ -116,8 +177,27 @@ def set_autostart(enable):
         log.warning("设置开机自启失败：%s", e)
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+def system_idle_seconds():
+    """系统最近一次输入（键鼠）距今多少秒；拿不到时返回 None"""
+    try:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        ticks = ctypes.windll.kernel32.GetTickCount()
+        return ((ticks - info.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        return None
+
+
 # ---------------- 主程序 ----------------
 class App:
+    _handle_errors = 0             # 消息泵累计异常次数（类属性兜底，便于测试直接构造）
+
     def __init__(self, cfg, selftest=False):
         self.cfg = cfg
         self.selftest = selftest
@@ -131,12 +211,22 @@ class App:
         self._hook_ids = []
         self._press_pos = None
         self._listener = None
+        self._listener_starts = 0
+        self._last_restart = 0.0
+        self._last_mouse_event = time.time()
+        self._handle_errors = 0
+        self._task_queue = task_queue
 
         self.root = tk.Tk()
         self.root.withdraw()
+        # 默认实现把回调异常写到 stderr，pythonw 下等于丢失，这里改写入 app.log
+        self.root.report_callback_exception = self._on_tk_exception
         ui.set_theme(cfg.get("ui", {}).get("theme", ui.DEFAULT_THEME))
         ui.apply_theme(self.root)
         self._build_windows()
+
+    def _on_tk_exception(self, exc, val, tb):
+        log.error("Tk 回调异常", exc_info=(exc, val, tb))
 
     def _build_windows(self):
         u = self.cfg["ui"]
@@ -164,9 +254,13 @@ class App:
     # ---- 生命周期 ----
     def start(self):
         if not self.selftest:
-            self._register_hotkeys()
-            self._start_mouse_listener()
-            self._start_tray()
+            # 每一步都单独兜住：钩子/托盘装不上也不许整个程序起不来
+            for step in (self._register_hotkeys, self._start_mouse_listener, self._start_tray):
+                try:
+                    step()
+                except Exception:
+                    log.exception("启动步骤失败：%s", step.__name__)
+            self.root.after(WATCHDOG_INTERVAL, self._watchdog)
         self.root.after(40, self._poll)
 
     def run(self):
@@ -223,15 +317,70 @@ class App:
 
     # ---- 鼠标拖选监听 ----
     def _start_mouse_listener(self):
+        # 心跳只写普通时间戳：回调线程里绝不碰 Tk，否则主线程一忙就会被卡住，
+        # 低级钩子回调超时后 Windows 会静默摘钩（无异常、无日志、彻底失效）
+        self._last_mouse_event = time.time()
+
         def on_click(x, y, button, pressed):
+            self._last_mouse_event = time.time()
             try:
                 self._on_click(x, y, button, pressed)
             except Exception as e:
                 log.exception("鼠标回调异常：%s", e)
 
-        self._listener = mouse.Listener(on_click=on_click)
+        def on_move(x, y):
+            self._last_mouse_event = time.time()
+
+        self._listener = mouse.Listener(on_click=on_click, on_move=on_move)
         self._listener.daemon = True
         self._listener.start()
+        self._listener_starts += 1
+        log.info("鼠标监听已启动（第 %d 次）", self._listener_starts)
+
+    def _restart_mouse_listener(self, reason):
+        now = time.time()
+        if now - self._last_restart < 60:      # 重建失败时别每 5 秒刷一次日志
+            return
+        self._last_restart = now
+        log.warning("重建鼠标监听：%s", reason)
+        old, self._listener = self._listener, None
+        if old is not None:
+            try:
+                old.stop()
+            except Exception:
+                log.exception("停止旧鼠标监听失败")
+        try:
+            self._start_mouse_listener()
+        except Exception:
+            log.exception("重建鼠标监听失败，稍后再试")
+
+    # ---- 钩子存活看门狗 ----
+    def _watchdog(self):
+        """周期性检查监听线程与钩子心跳，避免「程序还在但拖选全无反应」"""
+        try:
+            self._check_listener()
+        except Exception:
+            log.exception("钩子看门狗异常")
+        finally:
+            try:
+                self.root.after(WATCHDOG_INTERVAL, self._watchdog)
+            except Exception:            # 主窗口已销毁
+                pass
+
+    def _check_listener(self):
+        if self.selftest:
+            return
+        if self._listener is None or not self._listener.is_alive():
+            self._restart_mouse_listener("监听线程已退出")
+            return
+        idle = time.time() - self._last_mouse_event
+        if idle < HOOK_IDLE_LIMIT:
+            return
+        sys_idle = system_idle_seconds()
+        if sys_idle is not None and sys_idle > 60:
+            return                       # 用户也离开电脑了，不算钩子失效
+        self._restart_mouse_listener(
+            "已有 %.0f 秒未收到鼠标事件，系统仍在响应" % idle)
 
     def _inside_own_windows(self, x, y):
         for b in (self.icon.bounds(), self.result.bounds()):
@@ -327,16 +476,23 @@ class App:
                          args=(text, cancel, self.translator), daemon=True).start()
 
     def _translate_worker(self, text, cancel, translator):
+        started = time.time()
+
+        def elapsed():
+            return time.time() - started
+
         try:
             translator.translate(
                 text,
                 on_update=lambda acc: task_queue.put(("tip_text", acc)),
                 cancel=cancel,
             )
+            log.info("翻译完成：%d 字，用时 %.2f 秒", len(text), elapsed())
         except TranslationError as e:
+            log.warning("翻译失败：%d 字，用时 %.2f 秒：%s", len(text), elapsed(), e)
             task_queue.put(("tip_error", str(e)))
         except Exception as e:
-            log.exception("翻译异常")
+            log.exception("翻译异常：%d 字，用时 %.2f 秒", len(text), elapsed())
             task_queue.put(("tip_error", "翻译失败：%s" % e))
 
     # ---- 截图翻译 ----
@@ -488,23 +644,45 @@ class App:
                                  enabled=not self.selftest),
             )
             self.tray = pystray.Icon("hxy_translate", self._tray_image(), "划词翻译", menu)
-            threading.Thread(target=self.tray.run, daemon=True).start()
+            threading.Thread(target=self._run_tray, daemon=True).start()
             log.info("托盘已启动")
         except Exception as e:
             log.warning("托盘启动失败：%s", e)
 
+    def _run_tray(self):
+        """托盘消息循环：退出/异常都要留痕，否则托盘消失时完全查不到"""
+        try:
+            self.tray.run()
+            log.info("托盘线程已结束")
+        except Exception:
+            log.exception("托盘线程异常退出")
+
     # ---- 主线程消息泵 ----
     def _poll(self):
+        """主线程消息泵：单条消息出错只记日志，泵自身绝不停止"""
         try:
-            while True:
-                action, payload = task_queue.get_nowait()
+            self._drain_tasks(self._task_queue)
+        except Exception:                # 兜底：隔离层本身出错也不许停泵
+            log.exception("消息泵异常")
+        finally:
+            try:
+                self.root.after(40, self._poll)
+            except Exception:            # 主窗口已销毁（TclError 等）：泵随之结束
+                pass
+
+    def _drain_tasks(self, q):
+        """逐条处理队列消息：某条失败只累计并记录，后续消息照常处理"""
+        while True:
+            try:
+                action, payload = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
                 self._handle(action, payload)
-        except queue.Empty:
-            pass
-        try:
-            self.root.after(40, self._poll)
-        except tk.TclError:
-            pass
+            except Exception:
+                self._handle_errors += 1
+                log.exception("消息处理失败 action=%s（累计 %d 次）",
+                              action, self._handle_errors)
 
     def _handle(self, action, payload):
         if action == "theme":
@@ -602,6 +780,9 @@ def selftest():
 
 
 def main():
+    if _STARTUP_ERROR is not None:       # 依赖没起来：必须让用户看得见
+        report_startup_failure(_STARTUP_ERROR)
+        return 1
     parser = argparse.ArgumentParser(description="划词翻译 v2")
     parser.add_argument("--selftest", action="store_true", help="检查窗口与环境后退出")
     args = parser.parse_args()
@@ -611,8 +792,8 @@ def main():
 
     cfg = cfgmod.load()
     mutex = single_instance()
-    if mutex is None:
-        log.info("已有实例在运行，退出")
+    if mutex is ALREADY_RUNNING:
+        notice_already_running()
         return 0
     log.info("翻译源：%s", [p.name for p in Translator(cfg).providers])
     set_autostart(bool(cfg.get("autostart", False)))

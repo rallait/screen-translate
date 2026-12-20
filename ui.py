@@ -443,6 +443,7 @@ class IconWindow:
         self.on_trigger = on_trigger
         self.on_theme = on_theme
         self._imgs = {}
+        self._bounds = None          # 主线程维护的窗口矩形，供钩子线程无 Tk 读取
         self.win = tk.Toplevel(master)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -534,10 +535,12 @@ class IconWindow:
         w = h = self.size + self.pad * 2
         px, py = fit_position(x + 14, y + 16, w, h)
         self.win.geometry(f"+{px}+{py}")
+        self._bounds = (px, py, px + w, py + h)
         self.win.deiconify()
         fade(self.win, 0.0, 1.0, steps=4, delay=12)
 
     def hide(self):
+        self._bounds = None          # 先失效，避免隐藏动画期间仍被判定为「点在图标上」
         try:
             fade(self.win, 1.0, 0.0, steps=3, delay=10, on_done=self.win.withdraw)
         except Exception:
@@ -547,12 +550,8 @@ class IconWindow:
         return bool(self.win.winfo_ismapped())
 
     def bounds(self):
-        """返回 (l, t, r, b)，用于判断点击是否落在图标上"""
-        if not self.visible():
-            return None
-        return (self.win.winfo_x(), self.win.winfo_y(),
-                self.win.winfo_x() + self.win.winfo_width(),
-                self.win.winfo_y() + self.win.winfo_height())
+        """返回缓存的 (l, t, r, b)；钩子线程调用它，因此绝不能碰 Tk"""
+        return self._bounds
 
 
 # ---------------- 结果窗 ----------------
@@ -581,6 +580,7 @@ class ResultWindow:
         self._reveal_id = None       # 逐字浮现定时器
         self._reveal_target = ""     # 目标全文
         self._reveal_len = 0         # 已浮现字数
+        self._bounds = None          # 主线程维护的窗口矩形，供钩子线程无 Tk 读取
 
         self.win = tk.Toplevel(master)
         self.win.overrideredirect(True)
@@ -694,6 +694,7 @@ class ResultWindow:
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         px, py = fit_position(x, y, w, h)
         self.win.geometry(f"+{px}+{py}")
+        self._bounds = (px, py, px + w, py + h)
 
     # ---- 显示 ----
     def show_at(self, x, y, text="翻译中…"):
@@ -764,6 +765,7 @@ class ResultWindow:
         w, h = self.win.winfo_reqwidth(), self.win.winfo_reqheight()
         px, py = fit_position(self.win.winfo_x(), self.win.winfo_y(), w, h)
         self.win.geometry(f"+{px}+{py}")
+        self._bounds = (px, py, px + w, py + h)
 
     def _with_src(self, text):
         """双语对照：译文后附原文；报错/空文本不拼"""
@@ -828,6 +830,7 @@ class ResultWindow:
             pass
 
     def hide(self):
+        self._bounds = None          # 先失效，隐藏动画期间不再算作「自己的窗口」
         self._stop_loading()
         self._cancel_reveal()
         if self._speaking and self.on_speak:
@@ -844,11 +847,8 @@ class ResultWindow:
         return bool(self.win.winfo_ismapped())
 
     def bounds(self):
-        if not self.visible():
-            return None
-        return (self.win.winfo_x(), self.win.winfo_y(),
-                self.win.winfo_x() + self.win.winfo_width(),
-                self.win.winfo_y() + self.win.winfo_height())
+        """返回缓存的 (l, t, r, b)；钩子线程调用它，因此绝不能碰 Tk"""
+        return self._bounds
 
 
 # ---------------- 设置窗 ----------------
